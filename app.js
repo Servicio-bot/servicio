@@ -492,8 +492,20 @@ function vAdmAgenda() {
   ${days.length ? days.map(dd => { const vs = up.filter(v => v.fecha === dd); const df = daysFrom(dd);
     return `<div class="card"><div class="spread"><h2>${df === 0 ? 'Hoy' : df === 1 ? 'Mañana' : shortD(dd)}</h2><span class="muted small">${longD(dd)}</span></div><div class="list" style="margin-top:6px">
     ${vs.map(v => { const s = aSuc(v.sucursal_id);
-      return `<div class="li"><div><b>${esc(s.nombre)}</b><p class="muted small">${esc(aCli(s.cliente_id).nombre)} · ${esc(v.tipo)} · ${esc(aTec(v.tecnico_id).nombre)}</p></div>
+      return `<div class="li"><div><b>${esc(s.nombre)}</b><p class="muted small">${esc(aCli(s.cliente_id).nombre)} · ${esc(v.tipo)} · ${esc(aTec(v.tecnico_id).nombre)}</p>${resumenEquipos(A().equipos.filter(e => e.sucursal_id === v.sucursal_id))}</div>
       ${v.estado === 'completada' ? `<span class="pill ok"><i></i>${esc(v.os || 'Completada')}</span>` : `<button class="btn sm" data-act="delVis" data-v="${esc(v.id)}">${S.armed['v' + v.id] ? '¿Quitar?' : 'Quitar'}</button>`}</div>`; }).join('')}</div></div>`; }).join('') : '<p class="muted">No hay visitas programadas.</p>'}`;
+}
+/* Resumen de equipos de una sucursal: cantidad por modelo y sus aromas */
+function resumenEquipos(eqs) {
+  if (!eqs.length) return '<p class="muted small" style="margin-top:4px">Sin equipos cargados en la planilla.</p>';
+  const g = {};
+  eqs.forEach(e => { const m = String(e.modelo || 'Sin modelo').trim(); (g[m] = g[m] || []).push(String(e.aroma || '').trim() || 'Sin aroma'); });
+  return `<div class="eqsum">${Object.keys(g).map(m => {
+    const cnt = {}; g[m].forEach(a => { cnt[a] = (cnt[a] || 0) + 1; });
+    const ks = Object.keys(cnt);
+    const ar = ks.map(a => ks.length > 1 && cnt[a] > 1 ? `${a} (${cnt[a]})` : a).join(', ');
+    return `<span class="eqchip"><b>${g[m].length} ${esc(m)}</b> · ${esc(ar)}</span>`;
+  }).join('')}</div>`;
 }
 function vAdmTecnicos() {
   const f = S.form.tec;
