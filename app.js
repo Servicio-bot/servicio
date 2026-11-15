@@ -278,7 +278,7 @@ function newDraft(su, v) {
     tipos:v && v.tipo ? [v.tipo] : [], otro:'', reemplazo:'no',
     equipos:eqsOf(su.id).map(e => Object.assign({}, e, {atendido:true, nuevo:false, fotos:{}, aroma_anterior:e.aroma || ''})),
     trabajo:[], resultado:'', obs:'', proxima:addD((S.cat && S.cat.diasProxima) || 30), seguimiento:'no', motivo:'',
-    cliente:{nombre:su.encargado || '', rut:'', cargo:''}, firma:null, ausente:false};
+    cliente:{nombre:su.encargado || '', rut:'', cargo:''}, firma:null, ausente:false, gps:{}};
 }
 let draftT;
 function saveDraft() {
@@ -286,13 +286,42 @@ function saveDraft() {
   draftT = setTimeout(() => { if (S.draft) idb.put('kv', {draft:S.draft, step:S.step, tecId:tecId()}, 'borrador').catch(() => toast('No se pudo guardar el borrador. Revisa el espacio del teléfono.')); }, 400);
 }
 
+/* ---------- Ubicación (GPS): se registra al iniciar y al cerrar el servicio ---------- */
+function capturarGps(timeout) {
+  return new Promise(res => {
+    if (!navigator.geolocation) return res({error:'no disponible'});
+    let listo = false;
+    const fin = v => { if (!listo) { listo = true; res(v); } };
+    setTimeout(() => fin({error:'tiempo agotado'}), (timeout || 15000) + 2000);
+    navigator.geolocation.getCurrentPosition(
+      p => fin({lat:+p.coords.latitude.toFixed(6), lng:+p.coords.longitude.toFixed(6), acc:Math.round(p.coords.accuracy || 0), hora:nowHM()}),
+      e => fin({error: e.code === 1 ? 'permiso denegado' : e.code === 3 ? 'tiempo agotado' : 'no disponible'}),
+      {enableHighAccuracy:true, timeout:timeout || 15000, maximumAge:60000});
+  });
+}
+function gpsTxt(g) {
+  const i = g && g.inicio;
+  if (!i) return 'Registrando tu ubicación…';
+  if (i.error === 'permiso denegado') return 'Sin ubicación: activa el permiso de ubicación del teléfono para esta app.';
+  if (i.error) return 'No se pudo obtener la ubicación (' + esc(i.error) + '). Se intentará de nuevo al cerrar.';
+  return 'Ubicación registrada.';
+}
+function gpsInicio() {
+  const d = S.draft; if (!d) return;
+  d.gps = d.gps || {};
+  capturarGps(15000).then(g => {
+    d.gps.inicio = g; if (S.draft === d) saveDraft();
+    const el = document.getElementById('gpsst'); if (el) el.textContent = gpsTxt(d.gps);
+  });
+}
 function vStep1(d, su, c) {
   return `<div class="card"><p class="eyebrow">Datos del cliente</p><h3 style="margin-top:4px">${esc(c.nombre)}</h3>
     <dl class="kv"><div><dt>RUT</dt><dd>${esc(c.rut) || '—'}</dd></div><div><dt>N° sucursal</dt><dd>${esc([su.numero, su.nombre].filter(Boolean).join(' · '))}</dd></div>
     <div><dt>Dirección</dt><dd>${esc(su.direccion) || '—'}${su.comuna ? ', ' + esc(su.comuna) : ''}</dd></div><div><dt>Encargado</dt><dd>${esc(su.encargado) || '—'}</dd></div>
     <div><dt>Teléfono</dt><dd>${esc(su.telefono) || '—'}</dd></div><div><dt>Horario de atención</dt><dd>${esc(su.horario) || '—'}</dd></div></dl></div>
   <div class="grid2"><div class="field"><label for="f-correo">Correo para el respaldo</label><input id="f-correo" type="email" inputmode="email" data-bind="d.correo" value="${esc(d.correo)}"><span class="hint">La hoja de servicio llegará a este correo. Para varios, sepáralos con coma.</span></div>
-    <div class="field"><label for="f-lleg">Hora de llegada</label><input id="f-lleg" type="time" data-bind="d.llegada" value="${esc(d.llegada)}"></div></div>`;
+    <div class="field"><label for="f-lleg">Hora de llegada</label><input id="f-lleg" type="time" data-bind="d.llegada" value="${esc(d.llegada)}"></div></div>
+  <p class="hint-box small" id="gpsst">${gpsTxt(d.gps)}</p>`;
 }
 function vStep2(d) {
   return `<div class="card stack"><h3>¿Qué tipo de servicio es?</h3><p class="muted small">Puedes marcar más de uno.</p>
@@ -442,7 +471,7 @@ function vAdmResumen() {
   const delMes = d.servicios.filter(s => String(s.fecha).slice(0, 7) === mes);
   const porFact = d.servicios.filter(s => !s.factura_enviada);
   const errs = d.servicios.filter(s => /^Error/.test(s.estado_correo));
-  const attn = d.servicios.filter(s => !/^Conforme/.test(s.resultado) || s.seguimiento === 'SI').sort((a, b) => b.os - a.os).slice(0, 8);
+  const attn = d.servicios.filter(s => !/^Conforme/.test(s.resultado) || s.seguimiento === 'SI' || s.ubicacion === 'Lejos').sort((a, b) => b.os - a.os).slice(0, 8);
   const ult = ultimoPorSucursal();
   const prox = Object.values(ult).filter(s => s.proxima && daysFrom(s.proxima) <= 15).sort((a, b) => String(a.proxima).localeCompare(String(b.proxima)));
   return `<div class="kpis"><div class="card kpi"><b>${delMes.length}</b><span>Servicios este mes</span></div>
@@ -451,11 +480,23 @@ function vAdmResumen() {
     <div class="card kpi ${errs.length ? 'attn' : ''}"><b>${errs.length}</b><span>Correos con error</span></div></div>
   <div class="cols">
     <div class="card"><h2>Requiere atención</h2><div class="list" style="margin-top:6px">${attn.length ? attn.map(s => `<div class="li"><div><b>${esc(s.sucursal)}</b> <span class="muted small mono">${osNum(s.os)}</span>
-      <p class="muted small">${dmy(s.fecha)} · ${esc(s.motivo || s.obs || '')}</p></div><div class="stack" style="align-items:flex-end;gap:6px">${pillRes(s.resultado)}<a class="link small" href="${esc(s.pdf)}" target="_blank" rel="noopener">Ver PDF</a></div></div>`).join('') : '<p class="muted">Todo en orden.</p>'}</div></div>
+      <p class="muted small">${dmy(s.fecha)} · ${esc(s.tecnico || '')}${s.ubicacion === 'Lejos' ? ' · Cerrado lejos de la sucursal' : ''}${s.motivo || s.obs ? ' · ' + esc(s.motivo || s.obs) : ''}</p></div><div class="stack" style="align-items:flex-end;gap:6px">${s.ubicacion === 'Lejos' ? pillUbic(s).split('<br>')[0] : ''}${pillRes(s.resultado)}<a class="link small" href="${esc(s.pdf)}" target="_blank" rel="noopener">Ver PDF</a></div></div>`).join('') : '<p class="muted">Todo en orden.</p>'}</div></div>
     <div class="card"><h2>Mantenciones por vencer</h2><div class="list" style="margin-top:6px">${prox.length ? prox.map(s => { const df = daysFrom(s.proxima);
       return `<div class="li"><div><b>${esc(s.sucursal)}</b><p class="muted small">${esc(s.cliente)} · ${dmy(s.proxima)}</p></div>
       <span class="pill ${df < 0 ? 'bad' : df <= 5 ? 'warn' : 'info'}">${df < 0 ? `Vencida hace ${-df} d` : df === 0 ? 'Hoy' : `En ${df} días`}</span></div>`; }).join('') : '<p class="muted">Ninguna en los próximos 15 días.</p>'}</div></div>
   </div><p class="footnote">Correos disponibles hoy: ${d.cuota}</p>`;
+}
+function mapaUrl(g) { const m = String(g || '').match(/(-?\d+\.\d+),\s*(-?\d+\.\d+)/); return m ? `https://www.google.com/maps?q=${m[1]},${m[2]}` : ''; }
+function pillUbic(s) {
+  const u = String(s.ubicacion || ''), km = d => d >= 1000 ? (d / 1000).toFixed(1).replace('.', ',') + ' km' : Math.round(d) + ' m';
+  let html;
+  if (u === 'En el lugar') html = `<span class="pill ok"><i></i>En el lugar${s.distancia_m !== '' ? ' · ' + km(s.distancia_m) : ''}</span>`;
+  else if (u === 'Lejos') html = `<span class="pill bad"><i></i>Lejos · ${km(s.distancia_m)}</span>`;
+  else if (u === 'Ubicación de sucursal registrada') html = '<span class="pill info"><i></i>Sucursal ubicada</span>';
+  else if (u === 'Sucursal sin coordenadas') html = '<span class="pill warn"><i></i>Sucursal sin coordenadas</span>';
+  else html = '<span class="pill"><i></i>Sin ubicación</span>';
+  const url = mapaUrl(s.gps);
+  return html + (url ? `<br><a class="link small" href="${url}" target="_blank" rel="noopener">Ver en mapa</a>` : '');
 }
 function vAdmServicios() {
   const a = S.adm;
@@ -464,13 +505,13 @@ function vAdmServicios() {
   if (a.fCli) list = list.filter(s => aSuc(s.sucursal_id).cliente_id === a.fCli);
   return `<div class="grid2"><div class="field"><label for="ft">Técnico</label><select id="ft" data-adm="fTec"><option value="">Todos</option>${A().tecnicos.map(t => `<option value="${esc(t.id)}" ${a.fTec === t.id ? 'selected' : ''}>${esc(t.nombre)}</option>`).join('')}</select></div>
     <div class="field"><label for="fc">Cliente</label><select id="fc" data-adm="fCli"><option value="">Todos</option>${A().clientes.map(c => `<option value="${esc(c.id)}" ${a.fCli === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></div></div>
-  <div class="card" style="padding:6px 8px"><div class="scroll"><table class="tbl"><thead><tr><th>Fecha</th><th>Orden</th><th>Sucursal</th><th>Técnico</th><th>Resultado</th><th>Correo</th><th>Factura creada</th><th>Factura enviada</th><th></th></tr></thead><tbody>
+  <div class="card" style="padding:6px 8px"><div class="scroll"><table class="tbl"><thead><tr><th>Fecha</th><th>Orden</th><th>Sucursal</th><th>Técnico</th><th>Ubicación</th><th>Resultado</th><th>Correo</th><th>Factura creada</th><th>Factura enviada</th><th></th></tr></thead><tbody>
   ${list.length ? list.map(s => `<tr><td>${dmy(s.fecha)}</td><td class="mono">${osNum(s.os)}</td><td><b>${esc(s.sucursal)}</b><br><span class="muted small">${esc(s.cliente)}</span></td>
-    <td>${esc(s.tecnico)}</td><td>${pillRes(s.resultado)}</td><td>${pillCorreo(s.estado_correo)}</td>
+    <td>${esc(s.tecnico)}</td><td>${pillUbic(s)}</td><td>${pillRes(s.resultado)}</td><td>${pillCorreo(s.estado_correo)}</td>
     <td><input type="checkbox" aria-label="Factura creada" data-fact="${s.os}:creada" ${s.factura_creada ? 'checked' : ''}></td>
     <td><input type="checkbox" aria-label="Factura enviada" data-fact="${s.os}:enviada" ${s.factura_enviada ? 'checked' : ''}></td>
     <td><div class="row" style="flex-wrap:nowrap"><a class="btn sm" href="${esc(s.pdf)}" target="_blank" rel="noopener">PDF</a><a class="btn sm" href="${esc(s.carpeta)}" target="_blank" rel="noopener">Fotos</a>
-      <button class="btn sm" data-act="resend" data-v="${s.os}">${S.armed['r' + s.os] ? '¿Reenviar?' : 'Reenviar'}</button></div></td></tr>`).join('') : '<tr><td colspan="9" class="muted">Aún no hay servicios registrados.</td></tr>'}
+      <button class="btn sm" data-act="resend" data-v="${s.os}">${S.armed['r' + s.os] ? '¿Reenviar?' : 'Reenviar'}</button></div></td></tr>`).join('') : '<tr><td colspan="10" class="muted">Aún no hay servicios registrados.</td></tr>'}
   </tbody></table></div></div>`;
 }
 function vAdmAgenda() {
@@ -666,11 +707,11 @@ const ACT = {
     const v = S.cat.visitas.find(x => x.id === t.dataset.v); const su = v && suc(v.sucursal_id);
     if (!su) return toast('Esa sucursal ya no está en la planilla. Pide a la administración que la revise.');
     if (S.borrador) return toast('Primero termina o descarta el servicio sin terminar.');
-    S.draft = newDraft(su, v); S.step = 1; S.err = ''; S.view = 'form'; saveDraft(); render(); scrollTop();
+    S.draft = newDraft(su, v); S.step = 1; S.err = ''; S.view = 'form'; saveDraft(); render(); scrollTop(); gpsInicio();
   },
   startFree(t) {
     if (S.borrador) return toast('Primero termina o descarta el servicio sin terminar.');
-    S.draft = newDraft(suc(t.dataset.v), null); S.step = 1; S.err = ''; S.view = 'form'; saveDraft(); render(); scrollTop();
+    S.draft = newDraft(suc(t.dataset.v), null); S.step = 1; S.err = ''; S.view = 'form'; saveDraft(); render(); scrollTop(); gpsInicio();
   },
   resumeDraft() { S.draft = S.borrador.draft; S.step = S.borrador.step || 1; S.borrador = null; S.err = ''; S.view = 'form'; render(); scrollTop(); },
   async discardDraft() { if (!arm('discard')) return; await idb.del('kv', 'borrador'); S.borrador = null; render(); },
@@ -699,6 +740,10 @@ const ACT = {
     if (!firma) { S.err = 'Primero registra tu firma (desde la agenda, “Cambiar mi firma”).'; return render(); }
     const os = takeOs();
     if (!os) { S.err = 'Este teléfono no tiene números de orden disponibles. Conéctate a internet un momento y vuelve a intentar.'; refreshCatalog(true); return render(); }
+    busy('Registrando ubicación…');
+    d.gps = d.gps || {};
+    d.gps.cierre = await capturarGps(10000);
+    if (!d.gps.inicio) d.gps.inicio = {error:'no registrada'};
     busy('Generando la hoja de servicio…');
     try {
       const s = Object.assign({}, JSON.parse(JSON.stringify(d)), {os, fecha:hoy(), firma:d.ausente ? null : d.firma, correo:d.correo.split(',').map(x => x.trim()).filter(Boolean).join(', ')});
