@@ -49,19 +49,43 @@ const ICONS = {
 };
 
 /* ---------- IndexedDB: cola de envíos, servicios cerrados y borrador ---------- */
-let DBH;
+let DBH = null, DB_OPENING = null;
 function idbOpen() {
-  return new Promise((res, rej) => {
+  if (DB_OPENING) return DB_OPENING;
+  DB_OPENING = new Promise((res, rej) => {
     const r = indexedDB.open('eco-servicio', 1);
     r.onupgradeneeded = () => { const d = r.result; ['cola','hechos'].forEach(n => d.createObjectStore(n, {keyPath:'uid'})); d.createObjectStore('kv'); };
-    r.onsuccess = () => { DBH = r.result; res(); };
-    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const d = r.result; DBH = d; DB_OPENING = null;
+      // iPhone cierra la conexión cuando la app pasa a segundo plano o queda con poca batería
+      d.onclose = () => { if (DBH === d) DBH = null; };
+      d.onversionchange = () => { try { d.close(); } catch (e) {} if (DBH === d) DBH = null; };
+      res();
+    };
+    r.onerror = () => { DB_OPENING = null; rej(r.error); };
+    r.onblocked = () => { DB_OPENING = null; rej(new Error('base de datos bloqueada')); };
   });
+  return DB_OPENING;
 }
-const tx = (store, mode, fn) => new Promise((res, rej) => {
-  const t = DBH.transaction(store, mode); const s = t.objectStore(store); const r = fn(s);
-  t.oncomplete = () => res(r && 'result' in r ? r.result : undefined); t.onerror = () => rej(t.error);
-});
+const conexionCerrada = e => e && (e.name === 'InvalidStateError' || e.name === 'TransactionInactiveError' || /clos/i.test(String(e.message || '')));
+async function tx(store, mode, fn, intento = 0) {
+  if (!DBH) await idbOpen();
+  try {
+    return await new Promise((res, rej) => {
+      const t = DBH.transaction(store, mode); const s = t.objectStore(store); const r = fn(s);
+      t.oncomplete = () => res(r && 'result' in r ? r.result : undefined);
+      t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('transacción cancelada'));
+    });
+  } catch (e) {
+    // Si el teléfono cerró la conexión, se vuelve a abrir y se reintenta (hasta 2 veces)
+    if (intento < 2 && conexionCerrada(e)) {
+      try { DBH && DBH.close(); } catch (x) {}
+      DBH = null; await new Promise(r => setTimeout(r, 150 * (intento + 1)));
+      return tx(store, mode, fn, intento + 1);
+    }
+    throw e;
+  }
+}
 const idb = {
   all: s => tx(s, 'readonly', st => st.getAll()),
   get: (s, k) => tx(s, 'readonly', st => st.get(k)),
@@ -88,7 +112,7 @@ const S = {
   online:navigator.onLine, cola:[], hechos:[], lastUid:null, syncing:false, syncErr:'', busy:'', modal:null,
   armed:{}, q:'',
   form:{login:{u:'', p:''}, adm:{u:'', p:''}, api:'', tec:{nombre:'', usuario:'', pin:''}, vis:{cliente_id:'', sucursal_id:'', tecnico_id:'', fecha:addD(1), tipo:'Mantención preventiva'}},
-  adm:{token:null, data:null, tab:'resumen', fTec:'', fCli:'', showPin:{}}
+  adm:{token:null, data:null, tab:'resumen', fTec:'', fCli:'', q:'', mes:'', est:'', showPin:{}}
 };
 try { S.adm.token = sessionStorage.getItem('eco.adm'); } catch (e) {}
 
@@ -283,7 +307,7 @@ function newDraft(su, v) {
 let draftT;
 function saveDraft() {
   clearTimeout(draftT);
-  draftT = setTimeout(() => { if (S.draft) idb.put('kv', {draft:S.draft, step:S.step, tecId:tecId()}, 'borrador').catch(() => toast('No se pudo guardar el borrador. Revisa el espacio del teléfono.')); }, 400);
+  draftT = setTimeout(() => { if (S.draft) idb.put('kv', {draft:S.draft, step:S.step, tecId:tecId()}, 'borrador').catch(() => toast('No se pudo guardar el borrador. Cierra la app, vuelve a abrirla y continúa: lo avanzado se recupera.')); }, 400);
 }
 
 /* ---------- Ubicación (GPS): se registra al iniciar y al cerrar el servicio ---------- */
@@ -562,18 +586,65 @@ function vAdmTecnicos() {
       <div class="row" style="flex-wrap:nowrap"><button class="btn sm" data-act="newPin" data-v="${esc(t.id)}">${S.armed['p' + t.id] ? '¿Nuevo PIN?' : 'Nuevo PIN'}</button>
       <button class="btn sm" data-act="tecActivo" data-v="${esc(t.id)}">${t.activo ? 'Desactivar' : 'Activar'}</button></div></div>`; }).join('')}</div></div>`;
 }
-function vAdmClientes() {
+/* ---------- Clientes: buscador + control de mantenciones del mes ---------- */
+const MESES_ES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+const mesTxt = m => { const [y, n] = String(m).split('-'); return MESES_ES[+n - 1] + ' ' + y; };
+const sinTilde = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+function mesesOpc() { const out = [], d = new Date(hoy() + 'T12:00'); d.setDate(1); d.setMonth(d.getMonth() + 1);
+  for (let k = 0; k < 14; k++) { out.push(iso(d).slice(0, 7)); d.setMonth(d.getMonth() - 1); } return out; }
+/** Estado de cada sucursal en el mes elegido */
+function estadoMes(s, mes) {
+  const sv = A().servicios.filter(x => x.sucursal_id === s.id && (x.periodo || String(x.fecha).slice(0, 7)) === mes).sort((a, b) => a.os - b.os);
+  if (sv.length) return {k:'hecha', sv};
+  const vs = A().visitas.filter(v => v.sucursal_id === s.id && String(v.fecha).slice(0, 7) === mes && String(v.estado).toLowerCase() !== 'completada').sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+  if (vs.length) return {k: daysFrom(vs[0].fecha) < 0 ? 'atrasada' : 'agendada', v: vs[0]};
+  return {k:'sin'};
+}
+function filasClientes() {
+  const a = S.adm, mes = a.mes || hoy().slice(0, 7), q = sinTilde(a.q).trim();
+  const words = q ? q.split(/\s+/) : [];
+  let sucs = A().sucursales.slice();
+  if (a.fCli) sucs = sucs.filter(s => s.cliente_id === a.fCli);
+  if (words.length) sucs = sucs.filter(s => { const txt = sinTilde([s.nombre, s.comuna, s.direccion, s.id, aCli(s.cliente_id).nombre, s.encargado].join(' ')); return words.every(w => txt.includes(w)); });
+  const rows = sucs.map(s => ({s, e: estadoMes(s, mes)}));
+  const cnt = {hecha:0, agendada:0, atrasada:0, sin:0}; rows.forEach(r => cnt[r.e.k]++);
+  const vis = a.est ? rows.filter(r => a.est === 'pend' ? r.e.k !== 'hecha' : r.e.k === a.est) : rows;
+  const pill = (r) => {
+    const e = r.e;
+    if (e.k === 'hecha') return e.sv.map(x => { const otroMes = String(x.fecha).slice(0, 7) !== mes;
+      return `<div style="margin-bottom:4px"><span class="pill ok"><i></i>Hecha · ${dmy(x.fecha)}</span> <span class="mono small">${osNum(x.os)}</span> <a class="link small" href="${esc(x.pdf)}" target="_blank" rel="noopener">PDF</a>${otroMes ? `<br><span class="muted small">Realizada el ${dmy(x.fecha)}, corresponde a ${mesTxt(mes)}</span>` : ''}</div>`; }).join('');
+    if (e.k === 'agendada') return `<span class="pill info"><i></i>Agendada · ${dmy(e.v.fecha)}</span><br><span class="muted small">${esc(aTec(e.v.tecnico_id).nombre)}</span>`;
+    if (e.k === 'atrasada') return `<span class="pill bad"><i></i>Atrasada · era el ${dmy(e.v.fecha)}</span><br><span class="muted small">${esc(aTec(e.v.tecnico_id).nombre)}</span>`;
+    return '<span class="pill warn"><i></i>Sin mantención</span>';
+  };
+  const grupos = {}; vis.forEach(r => (grupos[r.s.cliente_id] = grupos[r.s.cliente_id] || []).push(r));
   const ult = ultimoPorSucursal();
-  return `<p class="hint-box">Para agregar o editar clientes, sucursales y equipos, usa la planilla. Los cambios llegan a los técnicos la próxima vez que abran la app con señal.</p>` +
-    A().clientes.map(c => { const sucs = A().sucursales.filter(s => s.cliente_id === c.id);
-    return `<div class="card stack"><div class="spread"><div><h2>${esc(c.nombre)}</h2><p class="muted small">RUT ${esc(c.rut)}</p></div><span class="pill">${sucs.length} sucursales</span></div>
-    <div class="scroll"><table class="tbl" style="min-width:640px"><thead><tr><th>Sucursal</th><th>Encargado</th><th>Correo de respaldo</th><th>Equipos</th><th>Último servicio</th></tr></thead><tbody>
-    ${sucs.map(s => { const l = ult[s.id]; return `<tr><td><b>${esc(s.nombre)}</b><br><span class="muted small">${esc(s.comuna)}</span></td><td>${esc(s.encargado)}</td>
-      <td>${esc(s.correo) || '—'}${s.enviar_correo ? '' : '<br><span class="pill">Sin correo automático</span>'}</td><td>${A().equipos.filter(e => e.sucursal_id === s.id).length}</td><td>${l ? dmy(l.fecha) + ' · ' + osNum(l.os) : '—'}</td></tr>`; }).join('')}
+  const kpi = `<div class="kpis"><div class="card kpi"><b>${rows.length}</b><span>Sucursales</span></div>
+    <div class="card kpi"><b>${cnt.hecha}</b><span>Hechas en ${mesTxt(mes)}</span></div>
+    <div class="card kpi"><b>${cnt.agendada}</b><span>Agendadas</span></div>
+    <div class="card kpi ${cnt.atrasada + cnt.sin ? 'attn' : ''}"><b>${cnt.atrasada + cnt.sin}</b><span>Atrasadas o sin mantención</span></div></div>`;
+  if (!vis.length) return kpi + `<p class="muted">No hay sucursales que coincidan${q ? ` con “${esc(a.q)}”` : ''}.</p>`;
+  return kpi + A().clientes.filter(c => grupos[c.id]).map(c => { const rs = grupos[c.id];
+    return `<div class="card stack"><div class="spread"><div><h2>${esc(c.nombre)}</h2>${c.rut && c.rut !== 'undefined' ? `<p class="muted small">RUT ${esc(c.rut)}</p>` : ''}</div><span class="pill">${rs.length} sucursal${rs.length === 1 ? '' : 'es'}</span></div>
+    <div class="scroll"><table class="tbl" style="min-width:680px"><thead><tr><th>Sucursal</th><th>Equipos</th><th>Mantención de ${mesTxt(mes)}</th><th>Último servicio</th></tr></thead><tbody>
+    ${rs.map(r => { const s = r.s, l = ult[s.id]; return `<tr><td><b>${esc(s.nombre)}</b><br><span class="muted small">${esc([s.direccion, s.comuna].filter(Boolean).join(' · '))}</span></td>
+      <td>${A().equipos.filter(e => e.sucursal_id === s.id).length}</td><td>${pill(r)}</td>
+      <td>${l ? `${dmy(l.fecha)} · <span class="mono small">${osNum(l.os)}</span><br><a class="link small" href="${esc(l.pdf)}" target="_blank" rel="noopener">PDF</a> · <a class="link small" href="${esc(l.carpeta)}" target="_blank" rel="noopener">Fotos</a>` : '—'}</td></tr>`; }).join('')}
     </tbody></table></div></div>`; }).join('');
 }
+function vAdmClientes() {
+  const a = S.adm, mes = a.mes || hoy().slice(0, 7);
+  return `<div class="card stack" style="margin-bottom:12px"><div class="grid2">
+    <div class="field" style="grid-column:1/-1"><label for="cq">Buscar sucursal</label><input id="cq" type="search" autocomplete="off" data-admq="1" value="${esc(a.q || '')}" placeholder="Comuna, nombre, dirección o cliente. Ej: las condes"></div>
+    <div class="field"><label for="cc">Cliente</label><select id="cc" data-adm="fCli"><option value="">Todos</option>${A().clientes.map(c => `<option value="${esc(c.id)}" ${a.fCli === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></div>
+    <div class="field"><label for="cm">Mes de la mantención</label><select id="cm" data-adm="mes">${mesesOpc().map(m => `<option value="${m}" ${mes === m ? 'selected' : ''}>${mesTxt(m)}</option>`).join('')}</select></div>
+    <div class="field"><label for="ce">Mostrar</label><select id="ce" data-adm="est">${[['','Todas'],['hecha','Solo hechas'],['pend','Solo pendientes'],['atrasada','Solo atrasadas'],['sin','Sin mantención']].map(([v, t]) => `<option value="${v}" ${(a.est || '') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div></div>
+    <p class="muted small">Un servicio cuenta para el mes de la visita que completó. Por ejemplo, si estaba agendado el 30 de noviembre y se hizo el 1 de diciembre, cuenta para noviembre.</p></div>
+  <div id="ctlres">${filasClientes()}</div>
+  <p class="hint-box">Para agregar o editar clientes, sucursales y equipos, usa la planilla. Los cambios llegan a los técnicos la próxima vez que abran la app con señal.</p>`;
+}
 function vAdmin() {
-  const tabs = [['resumen','Resumen'],['servicios','Servicios'],['agenda','Agenda'],['tecnicos','Técnicos'],['clientes','Clientes']];
+  const tabs = [['resumen','Resumen'],['servicios','Servicios'],['agenda','Agenda'],['tecnicos','Técnicos'],['clientes','Clientes y mantenciones']];
   const body = {resumen:vAdmResumen, servicios:vAdmServicios, agenda:vAdmAgenda, tecnicos:vAdmTecnicos, clientes:vAdmClientes}[S.adm.tab]();
   return `<section class="portal-head"><div><p class="eyebrow">Administración</p><h1>Servicio técnico</h1></div>
     <div class="row"><a class="btn sm" href="${esc(A().planilla)}" target="_blank" rel="noopener">Abrir planilla</a><a class="btn sm" href="${esc(A().carpeta)}" target="_blank" rel="noopener">Respaldos en Drive</a>
@@ -786,7 +857,7 @@ const ACT = {
     catch (e) { if (/^SESION/.test(e.message)) { S.view = 'adminLogin'; S.err = 'La sesión venció. Vuelve a ingresar.'; render(); } else toast(cleanMsg(e.message)); }
     busy('');
   },
-  admLogout() { S.adm = {token:null, data:null, tab:'resumen', fTec:'', fCli:'', showPin:{}}; try { sessionStorage.removeItem('eco.adm'); } catch (e) {} S.view = S.ses ? 'agenda' : 'login'; render(); },
+  admLogout() { S.adm = {token:null, data:null, tab:'resumen', fTec:'', fCli:'', q:'', mes:'', est:'', showPin:{}}; try { sessionStorage.removeItem('eco.adm'); } catch (e) {} S.view = S.ses ? 'agenda' : 'login'; render(); },
   tab(t) { S.adm.tab = t.dataset.v; render(); },
   showPin(t) { S.adm.showPin[t.dataset.v] = !S.adm.showPin[t.dataset.v]; render(); },
   genPin() { S.form.tec.pin = String(1000 + Math.floor(Math.random() * 9000)); render(); },
@@ -820,6 +891,7 @@ document.addEventListener('submit', e => { e.preventDefault(); const a = e.targe
 function onBind(e) {
   const el = e.target;
   if (el.dataset.filter) { S.q = el.value; filterPick(); return; }
+  if (el.dataset.admq) { S.adm.q = el.value; const r = document.getElementById('ctlres'); if (r) r.innerHTML = filasClientes(); return; }
   if (el.dataset.adm && e.type === 'change') { S.adm[el.dataset.adm] = el.value; return render(); }
   if (el.dataset.fact && e.type === 'change') { const [os, campo] = el.dataset.fact.split(':'); admOp('factura', {os:Number(os), campo, valor:el.checked}); return; }
   const p = el.dataset.bind; if (!p) return;
@@ -847,6 +919,8 @@ document.addEventListener('change', async e => {
 
 /* ---------- Inicio ---------- */
 (async function boot() {
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !DBH) idbOpen().catch(() => {}); });
   try { await idbOpen(); } catch (e) { $('#app').innerHTML = '<p class="err">Este navegador no permite guardar datos. Abre la app en Chrome o Safari, fuera del modo incógnito.</p>'; return; }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   await loadQueues();
